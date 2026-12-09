@@ -30,7 +30,9 @@ changing dependencies: `utilities/.venv/bin/python -m pip freeze > utilities/req
 | `document_to_asciidoc.py` | Convert a `.pdf` or `.docx` to AsciiDoc. Tagged PDFs are read from their tags, untagged ones from their layout; scans and Word files go through Docling. |
 | `pdf_to_asciidoc.py` | The tagged and layout engines: tables with spans and alignment, nested lists, heading levels, inline styles, pictures at stored resolution. |
 | `picture_tables.py` | OCR for tables a PDF stores as pictures (RapidOCR, Tesseract and EasyOCR vote). Used by both engines unless `--no-ocr`. |
-| `check_fidelity.py` | Compare a converted `.adoc` with its source PDF. Exits 1 when a gate fails. |
+| `check_fidelity.py` | Compare a converted `.adoc` with its source PDF. Exits 1 when a gate fails, 3 when data findings need a decision. |
+| `data_integrity.py` | The data-integrity report shared by the converter and the checker: symbol-font decoding, findings, `// DATA-CHECK` comments, the number/unit/identifier comparison. |
+| `pdf_char_traits.py` | Teaches pdfplumber to report what it leaves out (clip rectangle, text render mode, glyph code, character spacing, font text map). Imported by the other scripts. |
 
 ```bash
 utilities/.venv/bin/python utilities/document_to_asciidoc.py input.pdf -o work/raw/input.adoc
@@ -179,6 +181,54 @@ lossless PNG, soft masks kept as alpha), with a `// REVIEW` comment. A picture t
 or stencils is saved as a render of its page area (at least 200 dpi). Logos in the page margin or
 repeated on several pages are dropped.
 
+## Data integrity: numbers, units, comparators, symbols
+
+A PDF's text layer can be wrong about the data of a document without any text going missing, and a check that reads
+the same layer cannot see it. Found in real documents: a Symbol-font `µ` whose text map says `m` ("6 mL" for "6 µL"),
+private-use codes that render as nothing, a `<` with a rule drawn under it (an author's `≤`), a table cell's last line
+clipped out of view that interleaves letter by letter with the cell below, a 14-digit identifier broken in two by a wrap,
+character spacing that splits "04017.03.01", a font with no text map (`(cid:71)`), and a scan whose hidden OCR layer
+misreads stamps and rare characters. The converter therefore **corrects what it can deterministically and flags the
+rest**. It never fails on these; it never stays silent either.
+
+| Problem | Treatment |
+| --- | --- |
+| Symbol-font letter (`m`, `a`, ...) or Word private-use code (`U+F06D`) | **Fixed**: decoded through the Symbol encoding by font name (`m`→`µ` U+00B5, `a`→`α`, `£`/`U+F0A3`→`≤`, ...). Each use is recorded (`fixed`, with page and context); the font is listed as an exposure (`info`). Bullets are decoded silently. |
+| Private-use, U+FFFD, or a glyph nothing can decode | Written as a visible `[U+XXXX]` (never blank or invisible) and **flagged** (`check`). |
+| `(cid:N)` (font with no text map) | Kept as written and **flagged** where it stands, plus the font. |
+| `<`/`>` with a rule exactly its own width under it | Kept as the text layer has it (the author typed `<`) and **flagged**; decide from the page image. |
+| Text clipped out of view (a cell cut short, or text deliberately masked) | **Dropped and flagged** with the dropped text: it is not on the page, and keeping it could publish redacted text. |
+| Digit run broken by a line wrap with no space glyph (a DI in a narrow cell) | **Fixed** (joined) when it is a stream-adjacent, aligned run of 10+ digits; a shorter one is kept apart and **flagged**. |
+| Character spacing (`Tc`) | The space threshold now includes it, so spaced letters are not split. |
+| Identifier with a space in it (`K0013 10`, `2075875000284 6`, `04017.03 .01`), digits mixed with `O`/`l`/`I` | **Flagged** (text scan of the output). |
+| Scan (invisible OCR layer) | **Flagged** once: every number and identifier is unverified; the numbers are listed in the report. |
+| Table read by OCR from a picture | **Flagged** (the cells needing a look were already in `// Check` comments). |
+
+**Where it is reported.** For every conversion: `// DATA-CHECK [check|fixed] CODE pN ...` comments next to each item (above
+the table for an item inside one, since a comment inside would become cell text) and a summary block under the title;
+`<output>.data-report.json` (removed when there are no findings); and a `DATA-INTEGRITY` block on the console that ends,
+when something needs review, with an instruction to an AI assistant to **stop, list the items, and ask the user**
+(AskUserQuestion) whether to leave each as converted, correct it by hand, or re-run with another engine, before
+anything is placed. `check_fidelity.py` repeats the findings in its report.
+
+**Exit status** (`document_to_asciidoc.py` and `check_fidelity.py`): `0` nothing needs a decision (automatic corrections
+may still be listed); `3` the output was written but one or more `check` findings need a human decision (not a failure:
+a `&&` chain still stops there, on purpose); `1` a gate failed or the conversion errored (`check_fidelity.py` uses `2`
+for unreadable input). `info` and `fixed` findings never change the status.
+
+**What the checker adds** (`check_fidelity.py`, "Data integrity"): numbers, units (µL, mg/dL, %, °C ...), comparators
+(`< > ≤ ≥ ±`) and identifiers (K-numbers, DIs, dates, phone numbers) are read from the PDF's characters (in content-stream
+order, clipped text excluded, symbol fonts decoded) and compared with the AsciiDoc as multisets with **no tolerance**
+(running headers and footers are allowed in the AsciiDoc but not required of it; a title may repeat them). Private-use
+characters, U+FFFD, `(cid:N)` and broken identifiers in the AsciiDoc are findings (the word tokenizer ignores them, which
+is how the gate once passed at 100% recall with a missing µ). Fonts that are symbol-named or have no text map, signs the
+author underlined, clipped text and invisible OCR text are listed. Open `// DATA-CHECK [check]` comments in the file keep the
+report open until a person has decided and deleted them.
+
+Not covered: an OCR cross-check of each number against a render of the page (a human compares the page images
+for items flagged `check`); redaction by a black box over live text (the text layer still holds it); `≤`/`≥` typed as `<`/`>`
+with no rule; Wingdings glyphs other than bullets (flagged as unreadable); numbers inside pictures.
+
 ## OCR for picture tables
 
 A PDF may hold a table as a picture, with no text underneath. With OCR on (the default; `--no-ocr`
@@ -279,6 +329,8 @@ Always review output against the source (`check_fidelity.py`, then the page imag
   something only with the source's page size and fonts, so read it as a guide; `--diff-dir` writes
   side-by-side images.
 
+- **Data integrity**: see the section above; findings are not gates, and give exit status 3.
+
 Gates are adjustable (`--min-content`, `--min-order`, `--min-cells`, `--min-shape`, `--min-appearance`).
 
 ## Tests
@@ -288,7 +340,10 @@ utilities/.venv/bin/python -m unittest discover -s utilities -p "test_*.py"
 ```
 
 `test_utilities.py` builds pages, lines and cells in memory, so it needs no sample documents
-(escaping tests use Asciidoctor and skip without it). Add a case for every defect you fix.
+(escaping tests use Asciidoctor and skip without it). `test_data_integrity.py` writes small PDFs by hand (a Symbol font
+whose text map says `m`, private-use codes, an underlined `<`, text clipped under a table cell, a wrapped identifier,
+character-spaced text, a font with no text map, a scan) and checks them through the converter, the command line and the
+gate; the gate tests need Pandoc. Add a case for every defect you fix.
 
 ## Adding a utility
 

@@ -151,7 +151,9 @@ include::{topics}/topics/{domain}/{slug}.adoc[leveloffset=+1]
    handling with the user. Check for a 510(k) decision summary (`IKE-DEX-INGEST` applies instead).
 2. **Convert**: `utilities/.venv/bin/python utilities/document_to_asciidoc.py src.docx -o work/raw/src.adoc`.
    Review the result against the source (cover art, text boxes and shapes are flattened into
-   pictures or lost; see `utilities/README.md`).
+   pictures or lost; see `utilities/README.md`). Exit status 3 or a `// DATA-CHECK` comment means
+   numbers, units, comparators, identifiers or symbols need a human decision: stop and settle them
+   with the user before going on (`utilities/README.md`, "Data integrity").
 3. **Normalize** line breaks on the converted file (below).
 4. **Decompose** into topics: author headers, summaries, keywords and index terms; move tables and
    images into the topics, with captions.

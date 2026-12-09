@@ -34,6 +34,10 @@ import statistics
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence, Union
 
+import pdf_char_traits  # noqa: F401  (teaches pdfplumber to report clip, render mode, glyph code, character spacing)
+from data_integrity import (
+    CHECK, CID_RE, FIXED, INFO, DataReport, data_tokens, decode_glyph, scan_text,
+)
 from structure_pages import paged_structure_tree
 
 _ITALIC_RE = re.compile(r"italic|oblique", re.IGNORECASE)
@@ -108,6 +112,15 @@ class Ch:
     link_title: str = ""  # the link annotation's own text (a tooltip), where it has one
     underline: bool = False  # a thin line is drawn right under it
     rot: int = 0  # 90 when the text runs up the page, -90 when it runs down
+    seq: int = -1  # position in the page's content stream: neighbours in it have no space glyph between them
+    spacing: float = 0.0  # character spacing (Tc) in points: the gap between letters of a spaced-out word
+    font: str = ""
+    cmap: str = ""  # tounicode | builtin | none: how the font maps glyph codes to text
+    fixes: tuple = ()  # (kind, before, after) corrections made to the glyph's text
+    ocr: bool = False  # invisible text (render mode 3): the hidden OCR layer of a scan
+    hidden: bool = False  # drawn outside its clip: not visible on the page
+    clip: Optional[tuple] = None  # (x0, top, x1, bottom) of the clip that hides it
+    marks: tuple = ()  # data-integrity marks put on it by a later step
 
 
 @dataclasses.dataclass
@@ -139,13 +152,40 @@ def make_char(raw: dict, owner: Optional[int], page: int) -> Ch:
     font = raw.get("fontname") or ""
     matrix = raw.get("matrix") or (1, 0, 0, 1, 0, 0)
     rot = (90 if matrix[1] > 0 else -90) if abs(matrix[1]) > abs(matrix[0]) else 0
+    # A symbol font's ToUnicode map names the glyph's Symbol code (or a private-use code), not the glyph: decode it.
+    text, fixes = decode_glyph(_normalize_char(raw["text"]), font)
     return Ch(
-        text=_normalize_char(raw["text"]),
+        text=text,
         x0=raw["x0"], x1=raw["x1"], top=raw["top"], bottom=raw["bottom"],
         size=raw.get("size") or (raw["bottom"] - raw["top"]),
         bold=bool(_BOLD_RE.search(font)), italic=bool(_ITALIC_RE.search(font)),
         owner=owner, page=page, rot=rot,
+        seq=raw.get("seq", -1), spacing=raw.get("charspace_pt") or 0.0, font=font, cmap=raw.get("font_cmap") or "",
+        fixes=tuple(fixes), ocr=raw.get("render_mode") == 3, hidden=raw.get("visible", 1.0) < 0.5,
+        clip=pdf_char_traits.clip_box(raw) if raw.get("visible", 1.0) < 0.5 else None,
     )
+
+
+def stream_order(page: Any) -> list[dict]:
+    """The characters of a page in content-stream order, numbered (``seq``): two characters with consecutive
+    numbers have no space glyph between them, whatever the layout says."""
+    chars = page.chars
+    for i, raw in enumerate(chars):
+        raw["seq"] = i
+    return chars
+
+
+def stream_text(chars: Sequence[Ch]) -> str:
+    """The text of characters in content-stream order, with a space where the layout has a gap or a new line."""
+    out: list[str] = []
+    previous: Optional[Ch] = None
+    for c in chars:
+        if previous is not None and c.text.strip() and previous.text.strip():
+            if abs(c.top - previous.top) > 0.5 * max(c.size, 1.0) or c.x0 - previous.x1 > 0.18 * c.size + max(previous.spacing, 0.0):
+                out.append(" ")
+        out.append(c.text if c.text.strip() else " ")
+        previous = c
+    return "".join(out)
 
 
 def unrotate(chars: list[Ch]) -> list[Ch]:
@@ -222,6 +262,14 @@ def mark_underlines(page: Any, chars: Iterable[Ch]) -> None:
         top = min(under, key=lambda c: c.top).top
         row = sorted((c for c in under if abs(c.top - top) <= 0.5 * c.size), key=lambda c: c.x0)
         first, last = row[0], row[-1]
+        if (all(c.text in ("<", ">") for c in row) and abs(first.x0 - x0) <= 1.0 and abs(x1 - last.x1) <= 1.0
+                and (x1 - x0) <= 1.3 * (last.x1 - first.x0)):
+            # A comparison sign with a rule exactly its own width under it: written as "<" and underlined, the
+            # usual way of meaning "≤". Not an underline (nothing else is under the rule) and not converted
+            # either: the author typed "<", so the sign stays as printed and a person decides.
+            for c in row:
+                c.marks += ("underlined-comparator",)
+            continue
         if not any(c.text.isalnum() for c in row):
             continue  # a full stop or an asterisk the line happens to run under
         if abs(first.x0 - x0) > 3 or not -2.5 <= x1 - last.x1 <= 4 or (x1 - x0) > 1.15 * (last.x1 - first.x0) + 4:
@@ -278,6 +326,22 @@ def _split_columns(members: list[Ch]) -> list[list[Ch]]:
     return groups
 
 
+def _settle_spaces(members: list[Ch]) -> None:
+    """A space glyph's box can overlap the letter after it (an OCR layer sets "1800", a space and "mg/day" with the
+    "m" starting before the space ends): sorted by position the space then lands inside the next word, "1800m g/day".
+    The content stream says where it is: right after its predecessor, before the characters written after it."""
+    for space in [c for c in members if not c.text.strip() and c.seq >= 0 and c.ocr]:  # only an OCR layer has this
+        before = [c for c in members if c.text.strip() and 0 <= c.seq < space.seq]
+        if not before:
+            continue
+        predecessor = max(before, key=lambda c: c.seq)
+        i, j = members.index(space), members.index(predecessor)
+        if j > i:  # the predecessor sorts after the space
+            members.insert(j, members.pop(i))
+        elif i > j + 1 and all(c.seq > space.seq for c in members[j + 1:i] if c.text.strip()):
+            members.insert(j + 1, members.pop(i))  # letters written later sort before it
+
+
 def group_lines(chars: Iterable[Ch]) -> list[Line]:
     """Cluster characters into text lines by vertical overlap, so raised marks stay in their line."""
     lines: list[list[Ch]] = []
@@ -304,6 +368,7 @@ def group_lines(chars: Iterable[Ch]) -> list[Line]:
     result = []
     for members, (top, bottom) in zip(lines, extents):
         members.sort(key=lambda c: c.x0)
+        _settle_spaces(members)
         for group in _split_columns(members):
             result.append(_line_of(group, top, bottom))
     result.sort(key=lambda ln: (ln.page, ln.top, ln.x0))
@@ -334,7 +399,9 @@ def line_units(line: Line) -> list[Unit]:
     previous: Optional[Ch] = None
     for ch in line.chars:
         if previous is not None and ch.text.strip() and previous.text.strip():
-            if ch.x0 - previous.x1 > 0.18 * line.size:
+            # Character spacing (Tc) widens every gap between letters by its own amount: a word's letters are
+            # that far apart, so a word gap has to be wider still.
+            if ch.x0 - previous.x1 > 0.18 * line.size + max(previous.spacing, 0.0):
                 units.append((" ", None))
         if not ch.text.strip():
             units.append((" ", None))
@@ -363,9 +430,52 @@ def line_units(line: Line) -> list[Unit]:
     return units
 
 
+# The report of the conversion in progress: join_units (a module function used from many places) says here
+# when it joins or leaves a number broken over lines. None outside a conversion.
+_report: Optional[DataReport] = None
+
+_WRAP_GLUE_DIGITS = 10  # a wrapped digit run this long is an identifier (a DI, a catalogue number), not two numbers
+
+
+def _edge_chars(line: Line) -> tuple[Optional[Ch], Optional[Ch]]:
+    visible = [c for c in line.chars if c.text.strip()]
+    return (visible[0], visible[-1]) if visible else (None, None)
+
+
+def _wrapped_digits(previous: Line, line: Line, right: float) -> Optional[tuple[str, str, bool]]:
+    """(digits at the end of the line before, digits at the start of this one, aligned) when a digit run was
+    broken by a line wrap: the two characters are neighbours in the content stream, so no space glyph was
+    ever written between them. Chrome and Word break a word too long for its cell in the middle, and say
+    nothing of the break; a space put there would split an identifier in two."""
+    first, last = _edge_chars(previous)[0], _edge_chars(previous)[1]
+    head = _edge_chars(line)[0]
+    if last is None or head is None or last.seq < 0 or head.seq != last.seq + 1:
+        return None
+    if not (last.text[-1:].isdigit() and head.text[:1].isdigit()):
+        return None
+    tail = ""
+    for c in reversed([c for c in previous.chars if c.text.strip()]):
+        if not c.text.isdigit():
+            break
+        tail = c.text + tail
+    lead = ""
+    for c in [c for c in line.chars if c.text.strip()]:
+        if not c.text.isdigit():
+            break
+        lead += c.text
+    # A wrap continues under the start of the line it broke, and the line it broke is a full one (the widest of
+    # the paragraph); a column of numbers, one to a line, is neither.
+    aligned = first is not None and abs(head.x0 - first.x0) <= 3.0 and head.top > last.top
+    full = previous.x1 >= right - 0.5 * previous.size
+    return (tail, lead, True) if aligned and full else None
+
+
 def join_units(lines: Sequence[Line]) -> list[Unit]:
-    """Join line units into one paragraph: a space between lines, none after a hyphen."""
+    """Join line units into one paragraph: a space between lines, none after a hyphen, and none inside a long
+    digit run a wrap broke (shorter digit runs the wrap broke are flagged, and joined with a space)."""
     out: list[Unit] = []
+    previous_line: Optional[Line] = None
+    right = max((ln.x1 for ln in lines), default=0.0)
     for line in lines:
         units = line_units(line)
         while units and units[0][0] == " ":
@@ -380,9 +490,25 @@ def join_units(lines: Sequence[Line]) -> list[Unit]:
                 and units[0][0].isalnum()
                 and (len(out) < 2 or out[-2][0].isalnum())
             )
+            wrapped = _wrapped_digits(previous_line, line, right) if previous_line is not None else None
+            if wrapped is not None and not glue:
+                tail, lead, aligned = wrapped
+                if aligned and len(tail) >= _WRAP_GLUE_DIGITS:
+                    glue = True
+                    if _report is not None:
+                        _report.add(
+                            "WRAP-JOIN", FIXED, f"digits split across two lines of a cell or paragraph were joined "
+                            f"without a space: {tail + lead!r} (the PDF wrote no space between {tail!r} and {lead!r})",
+                            page=line.page, before=f"{tail} {lead}", after=tail + lead, needle=tail + lead, once=True)
+                elif _report is not None and len(tail) >= 6:
+                    _report.add(
+                        "WRAP-DIGITS", CHECK, f"a number is broken over two lines with no space written between the "
+                        f"parts ({tail!r} / {lead!r}); written as two numbers, but it may be one: {tail + lead!r}",
+                        page=line.page, before=tail + lead, after=f"{tail} {lead}", needle=f"{tail} {lead}", once=True)
             if not glue:
                 out.append((" ", None))
         out.extend(units)
+        previous_line = line
     return _collapse_spaces(out)
 
 
@@ -1671,6 +1797,16 @@ class TaggedPdfConverter:
         self.pictures_kept = 0  # pictures left as pictures
         self._callouts = 0  # callout boxes found so far, for their group ids
         self._captioned: set[str] = set()  # kinds of caption written as block titles
+        self.report = DataReport(self.path.name)  # data-integrity findings (see data_integrity.py)
+        if not pdf_char_traits.AVAILABLE:
+            self.report.add(
+                "CLIP-ANALYSIS-UNAVAILABLE", CHECK,
+                "this pdfplumber is not the version pdf_char_traits.py patches: text clipped out of view, invisible OCR "
+                "text, character spacing and glyph codes were not analysed. Install the pinned pdfplumber "
+                "(requirements.lock) or check those by hand")
+        self._fonts: dict[tuple, dict] = {}  # (font, kind, map) -> pages, count and a sample of its text
+        self._visible_chars = 0
+        self._ocr_chars: dict[int, list[Ch]] = collections.defaultdict(list)  # invisible (OCR) text by page
 
     def _metadata_title(self) -> str:
         """The PDF's own /Title when it is a title and not a leftover (a file name, an editor's default)."""
@@ -1802,15 +1938,18 @@ class TaggedPdfConverter:
         Characters inside tagged table cells are filed under their cell; untagged characters are
         page furniture and dropped.
         """
-        flow, table_owned, made = [], [], []
+        flow, table_owned, made, hidden = [], [], [], []
         previous: Optional[dict] = None
-        for raw in page.chars:
+        for raw in stream_order(page):
             mcid = run_mcid(raw, previous)
             previous = dict(raw, mcid=mcid) if mcid is not None else None
             if mcid is None:
                 continue
             owner = self.owner.get((number, mcid))
             ch = make_char(raw, owner, number)
+            if ch.hidden:  # clipped out of view: never merged with the visible text it overlaps
+                hidden.append(ch)
+                continue
             made.append(ch)
             key = self.cell_of.get((number, mcid))
             if key is not None:
@@ -1823,6 +1962,7 @@ class TaggedPdfConverter:
                 flow.append(ch)
         mark_links(page, made)
         mark_underlines(page, made)
+        self._audit_page(number, made, hidden)
         return flow, table_owned
 
     def _release_misfiled(self, number: int) -> list[Ch]:
@@ -2143,7 +2283,8 @@ class TaggedPdfConverter:
         seen: collections.Counter[tuple[str, int]] = collections.Counter()
         for number, page in enumerate(self.pdf.pages, 1):
             keys = set()
-            for line in group_lines(make_char(raw, None, number) for raw in page.chars):
+            for line in group_lines(make_char(raw, None, number) for raw in stream_order(page)
+                                    if raw.get("visible", 1.0) >= 0.5):
                 text = _line_text(line)
                 if text:
                     keys.add((re.sub(r"\d+", "#", text.lower()), round(line.top / 4)))
@@ -2198,9 +2339,11 @@ class TaggedPdfConverter:
         furniture = self._layout_furniture()
         seq: list[Block] = []
         for number, page in enumerate(self.pdf.pages, 1):
-            chars = [make_char(raw, None, number) for raw in page.chars]
+            everything = [make_char(raw, None, number) for raw in stream_order(page)]
+            chars = [c for c in everything if not c.hidden]
             mark_links(page, chars)
             mark_underlines(page, chars)
+            self._audit_page(number, chars, [c for c in everything if c.hidden])
             dropped = {
                 id(c) for line in group_lines(chars)
                 if (re.sub(r"\d+", "#", _line_text(line).lower()), round(line.top / 4)) in furniture
@@ -2723,6 +2866,11 @@ class TaggedPdfConverter:
                    "// The picture is not in the text layer, so the checker cannot verify this table: compare it with the picture.",
                    f"// image::{ref}[Picture on page {block.page}]"]
         comment += [f"// Check {line}" for line in flagged]
+        say = (f"a picture table on page {block.page} was read by OCR (engines voting): its numbers, units and comparators "
+               f"are UNVERIFIED, since the picture has no text layer for the checker to compare; "
+               f"{len(flagged)} cell(s) are listed in `// Check` comments; compare every figure with the picture")
+        self.report.add("OCR-TABLE", CHECK, say, page=block.page, inline=True)
+        comment.append(f"// DATA-CHECK [check] OCR-TABLE p{block.page} {say}")
         parts = []
         if table.above:
             parts.append(escape(" ".join(table.above)))
@@ -3117,6 +3265,147 @@ class TaggedPdfConverter:
 
     # -- entry point -------------------------------------------------------------
 
+    # -- data integrity ------------------------------------------------------
+
+    def _audit_page(self, number: int, made: list[Ch], hidden: list[Ch]) -> None:
+        """Record what the page's characters say about the reliability of its data: corrections made to symbol
+        glyphs, glyphs nothing could decode, signs the author underlined, text clipped out of view, invisible
+        (OCR) text, and the fonts whose text map cannot be trusted. ``made`` is in content-stream order."""
+        report = self.report
+
+        def context(i: int, before: int = 3, after: int = 2) -> str:
+            return "".join(c.text for c in made[max(i - before, 0): i + after + 1])
+
+        self._visible_chars += sum(1 for c in made if c.text.strip())
+        cid_run: list[int] = []
+
+        def end_cid_run() -> None:
+            if not cid_run:
+                return
+            first, last = cid_run[0], cid_run[-1]
+            glyphs = "".join(made[i].text for i in cid_run)
+            report.add(
+                "CID-GLYPH", CHECK,
+                f"font {made[first].font} has no map from glyph codes to text, so the converter wrote {glyphs} "
+                f"({len(cid_run)} glyph(s)); read the real text from the page image",
+                page=number, after=glyphs, needle=context(first, 6, 0) + glyphs)
+            cid_run.clear()
+
+        for i, ch in enumerate(made):
+            if not ch.text.strip():
+                continue
+            if CID_RE.fullmatch(ch.text):
+                if cid_run and i != cid_run[-1] + 1:
+                    end_cid_run()
+                cid_run.append(i)
+            else:
+                end_cid_run()
+            if ch.ocr:
+                self._ocr_chars[number].append(ch)
+            key = (ch.font, ch.cmap)
+            entry = self._fonts.setdefault(key, {"pages": set(), "count": 0, "sample": "", "fixed": 0})
+            entry["pages"].add(number)
+            entry["count"] += 1
+            if len(entry["sample"]) < 30:
+                entry["sample"] += ch.text
+            for kind, before, after in ch.fixes:
+                if kind == "bullet":
+                    report.silent["bullet glyphs decoded"] += 1
+                elif kind == "unknown":
+                    report.add(
+                        "UNREADABLE-GLYPH", CHECK,
+                        f"glyph U+{ord(before):04X} (font {ch.font}) cannot be decoded; written as {after} so it is not "
+                        f"silently blank; read the real character from the page image",
+                        page=number, before=before, after=after, needle=context(i))
+                else:
+                    entry["fixed"] += 1
+                    how = (f"its text map says {before!r} but that is the Symbol-font code" if kind == "symbol"
+                           else f"its private-use code U+{ord(before):04X} is the Symbol-font code")
+                    report.add(
+                        "SYMBOL-GLYPH-DECODED", FIXED,
+                        f"{ch.font}: {how} for {after!r} (U+{ord(after[0]):04X}); written as {after!r}. "
+                        f"Confirm against the page image (for example a volume in µL, not mL)",
+                        page=number, before=before, after=after, needle=context(i))
+            if "underlined-comparator" in ch.marks:
+                other = "≤" if ch.text == "<" else "≥"
+                report.add(
+                    "UNDERLINED-COMPARATOR", CHECK,
+                    f"a {ch.text!r} has a rule drawn under it exactly as wide as the sign, which usually means {other!r}; "
+                    f"written as {ch.text!r}, as the text layer has it. Decide from the page image",
+                    page=number, before=ch.text, after=other, needle=context(i, 4, 3))
+        end_cid_run()
+        # text drawn outside its clip is not visible on the page: it is left out, so it cannot be confused with the
+        # visible text it overlaps (it would interleave letter by letter), and so redacted text cannot leak
+        run: list[Ch] = []
+        for ch in sorted([c for c in hidden if c.text.strip()], key=lambda c: c.seq) + [None]:
+            if ch is not None and (not run or ch.seq == run[-1].seq + 1):
+                run.append(ch)
+                continue
+            if run:
+                box = run[0].clip
+                # the visible text of the cell (or box) it was clipped to says where it belongs
+                inside = [c for c in made if box and box[0] - 1 <= (c.x0 + c.x1) / 2 <= box[2] + 1
+                          and box[1] - 1 <= (c.top + c.bottom) / 2 <= box[3] + 1]
+                if not inside:
+                    inside = [c for c in made if c.seq < run[0].seq][-24:]
+                report.add(
+                    "HIDDEN-TEXT-DROPPED", CHECK,
+                    f"text drawn outside its clip, so invisible on the page (a cell cut short?), was NOT written: "
+                    f"{''.join(c.text for c in run)!r}. If it belongs to the document, add it by hand",
+                    page=number, before="".join(c.text for c in run), needle=stream_text(inside).strip()[-30:])
+            run = [ch] if ch is not None else []
+
+    def _finish_audit(self, adoc: str) -> str:
+        """Add the document-level findings, scan the output itself, and mark the AsciiDoc."""
+        report = self.report
+        total = self._visible_chars
+        invisible = sum(len(v) for v in self._ocr_chars.values())
+        if invisible:
+            tokens = {}
+            for number, chars in sorted(self._ocr_chars.items()):
+                found = data_tokens(stream_text(chars))
+                tokens[number] = {k: sorted(v) for k, v in found.items() if v}
+            report.extra["invisible_text_tokens"] = tokens
+            flat = sorted({t for per in tokens.values() for kinds in per.values() for t in kinds})
+            if invisible >= 0.5 * max(total, 1):
+                report.add(
+                    "SCAN-OCR-LAYER", CHECK,
+                    f"this PDF is a scan: its {invisible} characters are invisible OCR text, reliable for body text but "
+                    f"wrong on stamps, handwriting, logos and rare characters (0/O, 1/l/I, stray spaces inside "
+                    f"identifiers, µ, ≤). Every number, unit and identifier is UNVERIFIED: check them against the page "
+                    f"images. Numbers and identifiers to check ({len(flat)}): {', '.join(flat[:40])}"
+                    + (" ..." if len(flat) > 40 else ""))
+            else:
+                report.add(
+                    "INVISIBLE-TEXT", CHECK,
+                    f"{invisible} characters are invisible (text render mode 3: an OCR layer or hidden text); they were "
+                    f"kept. Pages: {', '.join(str(n) for n in sorted(self._ocr_chars))}. Check their numbers against the page")
+        for (font, cmap), entry in sorted(self._fonts.items()):
+            from data_integrity import DINGBAT_FONT_RE, SYMBOL_FONT_RE
+            symbolic = bool(SYMBOL_FONT_RE.search(font) or DINGBAT_FONT_RE.search(font))
+            if not (symbolic or cmap == "none"):
+                continue
+            pages = ", ".join(f"p{n}" for n in sorted(entry["pages"]))
+            sample = entry["sample"].strip()
+            if cmap == "none":
+                if any(f.code == "CID-GLYPH" and font in f.message for f in report.findings):
+                    continue  # the glyphs it could not read are listed one by one
+                report.add("FONT-NO-TEXT-MAP", CHECK,
+                           f"font {font} has no map from glyph codes to text ({entry['count']} characters on {pages}, "
+                           f"e.g. {sample!r}); its text is a guess")
+            else:
+                report.add("FONT-EXPOSURE", INFO,
+                           f"symbol font {font} used for {entry['count']} characters on {pages} (e.g. {sample!r}); "
+                           f"{entry['fixed']} decoded from the Symbol encoding. Extractors agree on a wrong ToUnicode map, "
+                           f"so look at these places on the page")
+        seen = {f.code for f in report.findings}
+        for code, message, token in scan_text(adoc):
+            if code == "CID-GLYPH" and code in seen:
+                continue
+            report.add(code, CHECK, message, needle=token)
+        report.drop_unseen(adoc)
+        return report.annotate(adoc)
+
     def close(self) -> None:
         """Release the PDF files; ``convert`` does this itself."""
         self.pdf.close()
@@ -3125,9 +3414,12 @@ class TaggedPdfConverter:
             self._pdfium = None
 
     def convert(self) -> str:
+        global _report
+        _report = self.report
         try:
             return self._convert()
         finally:
+            _report = None
             self.close()
 
     def _align_margins(self, seq: list[Block]) -> None:
@@ -3247,4 +3539,4 @@ class TaggedPdfConverter:
                 else "none is a ruled table OCR can read"
             )
             self.notes.append(f"{self.pictures_kept} picture(s) left as pictures: they have no text layer and {reason}")
-        return f"{header}\n{text}\n"
+        return self._finish_audit(f"{header}\n{text}\n")

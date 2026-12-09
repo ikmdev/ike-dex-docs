@@ -19,6 +19,7 @@ Use those files as the worked example.
 **Convert and verify**
 - `utilities/.venv/bin/python utilities/document_to_asciidoc.py <src> -o work/raw/<name>.adoc` (setup: `./utilities/setup.sh`; scratch output goes in `work/`).
 - For a PDF, run `utilities/check_fidelity.py <src.pdf> <adoc>`; every gate should pass. The checker trusts the PDF's tags, so also compare page images against the source. See `utilities/README.md` for known gaps (cell shading, cover art, diagrams).
+- **Data findings stop the ingest.** The converter and `check_fidelity.py` flag numbers, units, comparators, identifiers and symbols they cannot guarantee (`// DATA-CHECK` comments, `<output>.data-report.json`, a `DATA-INTEGRITY` console block, exit status 3; see `utilities/README.md`, "Data integrity"). On exit status 3, or any `// DATA-CHECK [check]` comment, STOP before semantic-linebreak, decomposition or placing topics: list every `check` item (page, text) and the `fixed` ones to me with AskUserQuestion, ask whether to leave each as converted, hand-correct it from the page image, or re-run with another engine or flags, and apply my answers. A scan is always flagged: its numbers and identifiers are unverified, so compare them with the page images.
 - Report a converter defect rather than hand-patching one document; fixes belong in the converter as general rules.
 
 **Ingest**

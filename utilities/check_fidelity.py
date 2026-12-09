@@ -29,7 +29,14 @@ row and column spans, lists and inline emphasis) and compared with the PDF on:
   compared page by page with the source. Pagination rarely matches exactly, so
   treat the score as a guide; ``--diff-dir`` writes side-by-side images.
 
-The exit status is 1 when a gate fails, so the check can guard a conversion.
+* Data integrity (see data_integrity.py): numbers, units, comparators and identifiers of the PDF, read from its
+  characters, must be the same multisets as the AsciiDoc's, with no tolerance; private-use characters, U+FFFD and
+  ``(cid:N)`` in the AsciiDoc, symbol and map-less fonts, signs the author underlined, and invisible (OCR) text are
+  listed. These findings are not failures: they are the places where a person must decide, and the report ends
+  with an instruction to an AI assistant to stop and ask the user before placing topics.
+
+The exit status is 1 when a gate fails, so the check can guard a conversion; it is 3 (``EXIT_DATA_REVIEW``) when
+every gate passes but data findings need a human decision.
 Tag structure carries no cell span attributes in the PDFs seen so far, so a
 table's spans are checked indirectly, through its cells per row.
 """
@@ -48,6 +55,11 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+import pdf_char_traits  # noqa: F401  (pdfplumber then reports clip, render mode, glyph code and character spacing)
+from data_integrity import (
+    CHECK, CID_RE, EXIT_DATA_REVIEW, FIXED, INFO, REPORT_SUFFIX, DataReport, compare_tokens, data_tokens,
+    decode_glyph, decode_private_use, merge_tokens, scan_text,
+)
 from structure_pages import paged_structure_tree
 
 _TOKEN_RE = re.compile(r"[^\W_]+|[%±≥≤<>=×°+/]")
@@ -120,6 +132,7 @@ class AsciiDocModel:
         text = _with_labels(path.read_text(encoding="utf-8"))
         ast = json.loads(pypandoc.convert_text(text, "json", format="asciidoc"))
         self.words: list[str] = []
+        self.texts: list[str] = []  # the text of each paragraph, heading and table cell, spaces kept
         self.heading_levels: list[int] = []
         self.list_items = 0
         self.tables: list[dict[str, Any]] = []
@@ -129,9 +142,12 @@ class AsciiDocModel:
         self.table_ranges: list[tuple[int, int]] = []  # word index ranges that came from tables
         # the document title (= Title) is metadata to Pandoc, not a block
         title = ast.get("meta", {}).get("title", {})
+        self.title_text = ""
         if title.get("t") == "MetaInlines":
-            self._emit(self._text(title["c"]))
+            self.title_text = self._text(title["c"])
+            self._emit(self.title_text)
         elif title.get("t") == "MetaString":
+            self.title_text = title["c"]
             self._emit(title["c"])
         self._blocks(ast["blocks"])
         # a table written with no frame or grid is a list set in aligned columns, not a ruled table of the PDF:
@@ -197,6 +213,7 @@ class AsciiDocModel:
     # -- blocks ------------------------------------------------------------
 
     def _emit(self, text: str) -> None:
+        self.texts.append(text)
         self.words.extend(tokens(text))
 
     def _blocks(self, blocks: Iterable[dict]) -> None:
@@ -422,7 +439,7 @@ class PdfModel:
         self.path = path
         pages = pdfium.PdfDocument(str(path))
         raw_pages = [
-            re.split(r"\r?\n", pages[i].get_textpage().get_text_range())
+            re.split(r"\r?\n", decode_private_use(pages[i].get_textpage().get_text_range()))
             for i in range(len(pages))
         ]
         pages.close()
@@ -500,7 +517,8 @@ class PdfModel:
         for number, page in enumerate(self.plumber.pages, 1):
             runs: dict[int, list[dict]] = collections.defaultdict(list)
             previous: Optional[dict] = None
-            for char in page.chars:
+            for seq, char in enumerate(page.chars):
+                char["seq"] = seq  # position in the content stream (neighbours have no space glyph between them)
                 mcid = char.get("mcid")
                 if mcid is None and previous is not None:
                     # a ligature and the letters after it can sit outside the marked content (see the converter)
@@ -1343,6 +1361,219 @@ def check_appearance(
 # --------------------------------------------------------------------------
 
 
+# --------------------------------------------------------------------------
+# Data integrity: numbers, units, comparators, identifiers, symbols
+# --------------------------------------------------------------------------
+
+
+def _pdf_segments(chars: list[dict]) -> list[tuple[str, float]]:
+    """Texts of runs of characters in content-stream order, cut where the layout jumps (another cell or column).
+
+    This is deliberately not the converter's reading: no sorting by position, so a clipped line cannot be
+    interleaved, and a word wrapped in the middle (neighbours in the stream, so no space glyph was written
+    between them) stays one word. Characters clipped out of view are not read. Text is decoded with the font's
+    own encoding for symbol fonts (see data_integrity.decode_glyph)."""
+    segments: list[tuple[str, float]] = []
+    out: list[str] = []
+    top = 0.0
+    previous: Optional[dict] = None
+    left = line_left = 0.0
+
+    def flush() -> None:
+        nonlocal out
+        if out:
+            segments.append(("".join(out), top))
+        out = []
+
+    for char in sorted(chars, key=lambda c: c["seq"]):
+        if char.get("visible", 1.0) < 0.5:
+            continue
+        text = decode_glyph(char["text"], char.get("fontname") or "")[0]
+        if not text.strip():
+            if previous is not None:
+                out.append(" ")
+            previous = char if previous is not None else None
+            continue
+        size = max(char.get("size") or 10, 1.0)
+        if previous is None or not out:
+            flush()
+            left = line_left = char["x0"]
+            top = char["top"]
+        elif abs(char["top"] - previous["top"]) <= 0.5 * size:
+            gap = char["x0"] - previous["x1"]
+            if gap < -0.5 * size or gap > 2.5 * size:
+                flush()
+                left = line_left = char["x0"]
+                top = char["top"]
+            elif gap > 0.18 * size + max(previous.get("charspace_pt") or 0.0, 0.0) and out[-1] != " ":
+                out.append(" ")
+        else:
+            below = 0 < char["top"] - previous["top"] < 2.2 * size
+            if not (below and abs(char["x0"] - left) < 3 * size):
+                flush()
+                left = line_left = char["x0"]
+                top = char["top"]
+            else:
+                digits = 0
+                for piece in reversed(out):
+                    if not piece.isdigit():
+                        break
+                    digits += 1
+                # no space glyph between two neighbours of the stream: a digit run too long for its cell, or a
+                # hyphenated identifier broken after its hyphen ("TBIL-5903-" / "1")
+                glue = (char["seq"] == previous["seq"] + 1 and abs(char["x0"] - left) <= 3.0 and (
+                    (text[:1].isdigit() and out[-1].isdigit() and digits >= 10)
+                    or (previous["text"] in ("-", "‐", "‑") and text[:1].isalnum())))
+                if not glue and out[-1] != " ":
+                    out.append(" ")
+                line_left = char["x0"]
+        out.append(text)
+        previous = char
+    flush()
+    return segments
+
+
+def _underlined_comparators(page: Any, number: int) -> list[tuple[int, str, str]]:
+    """Signs "<" and ">" with a thin rule under them exactly as wide as the sign (an author's way of writing
+    "≤" and "≥"): (page, sign, text around it)."""
+    rules = []
+    for kind in ("rects", "lines", "curves"):
+        for item in getattr(page, kind):
+            if item["bottom"] - item["top"] <= 1.5 and item["x1"] - item["x0"] >= 2:
+                rules.append(((item["top"] + item["bottom"]) / 2, item["x0"], item["x1"]))
+    found = []
+    chars = [c for c in page.chars if c.get("visible", 1.0) >= 0.5]
+    for i, c in enumerate(chars):
+        if c["text"] not in ("<", ">"):
+            continue
+        for y, x0, x1 in rules:
+            if (abs(x0 - c["x0"]) <= 1.0 and abs(x1 - c["x1"]) <= 1.0 and (x1 - x0) <= 1.3 * (c["x1"] - c["x0"])
+                    and c["bottom"] - 0.35 * c["size"] <= y <= c["bottom"] + 0.3 * c["size"]):
+                near = "".join(d["text"] for d in chars[max(i - 12, 0): i + 8])
+                found.append((number, c["text"], near))
+                break
+    return found
+
+
+def check_data(pdf: PdfModel, adoc: AsciiDocModel, adoc_path: Path) -> DataReport:
+    """Data findings: zero-tolerance comparison of numbers, units, comparators and identifiers between the PDF's
+    characters and the AsciiDoc, plus every place the text layer or the output cannot be trusted. Not gate
+    failures: each is a decision for a person."""
+    report = DataReport(pdf.path.name)
+    text = adoc_path.read_text(encoding="utf-8")
+
+    # 1. the output itself: what the word tokenizer cannot see (private-use, U+FFFD, (cid:N)) and broken identifiers
+    for code, message, token in scan_text(text):
+        report.add(code, CHECK, message, needle=token)
+    marked = sum(1 for line in text.split("\n") if line.startswith("// DATA-CHECK [check]"))
+    if marked:
+        report.add("DATA-CHECK-COMMENTS", CHECK,
+                   f"{marked} `// DATA-CHECK` comment(s) are in the AsciiDoc: the converter flagged these places and "
+                   f"they stay open until the user has decided about each (then delete the comments)")
+
+    # 2. the PDF: fonts, glyphs, invisible text, underlined signs; and the data tokens per page
+    core: list[tuple[int, str, float]] = []  # what the AsciiDoc must hold: the tagged text, or all text
+    every: list[tuple[int, str, float]] = []  # what it may hold: every character of every page
+    visible = invisible = 0
+    fonts: dict[tuple[str, str], dict] = {}
+    for number, page in enumerate(pdf.plumber.pages, 1):
+        chars = page.chars
+        if pdf.tagged:
+            allowed = {(p, m) for p, m, _ in pdf.tag_runs}
+            chars = [c for m, run in pdf.mcid_chars.get(number, {}).items() if (number, m) in allowed for c in run]
+        for c in page.chars:
+            if not c["text"].strip():
+                continue
+            visible += 1
+            invisible += c.get("render_mode") == 3
+            key = (c.get("fontname") or "", c.get("font_cmap") or "")
+            entry = fonts.setdefault(key, {"pages": set(), "count": 0, "sample": "", "decoded": 0})
+            entry["pages"].add(number)
+            entry["count"] += 1
+            if len(entry["sample"]) < 30:
+                entry["sample"] += c["text"]
+            new, changes = decode_glyph(c["text"], key[0])
+            entry["decoded"] += sum(1 for kind, _, _ in changes if kind in ("symbol", "private"))
+            for kind, before, after in changes:
+                if kind == "unknown":
+                    report.add("UNREADABLE-GLYPH", CHECK,
+                               f"glyph U+{ord(before):04X} (font {key[0]}) has no decoding; it is not text", page=number)
+        for number_, sign, near in _underlined_comparators(page, number):
+            report.add("UNDERLINED-COMPARATOR", CHECK,
+                       f"a {sign!r} has a rule exactly its own width under it (usually written for "
+                       f"{'≤' if sign == '<' else '≥'!r}); check the page image", page=number_, needle=near)
+        cid = "".join(c["text"] for c in page.chars if CID_RE.fullmatch(c["text"]))
+        if cid:
+            report.add("CID-GLYPH", CHECK, f"the PDF's text layer holds undecodable glyphs {cid[:60]} (no font map)", page=number)
+        hidden = "".join(c["text"] for c in page.chars if c.get("visible", 1.0) < 0.5 and c["text"].strip())
+        if hidden:
+            report.add("HIDDEN-TEXT", CHECK,
+                       f"text clipped out of view on the page, absent from the data comparison: {hidden[:80]!r}", page=number)
+        everything = [(number, t, top) for t, top in _pdf_segments(page.chars)]
+        every += everything
+        core += [(number, t, top) for t, top in _pdf_segments(chars)] if pdf.tagged else everything
+    # running headers and footers: a segment that repeats at one height on half the pages (or that the text check
+    # already knows as furniture) is allowed in the AsciiDoc but not required of it
+    seen: collections.Counter[tuple[str, int]] = collections.Counter()
+    for key in {(re.sub(r"\d+", "#", t.lower()), round(top / 4), n) for n, t, top in every}:
+        seen[key[:2]] += 1
+    repeating = {key for key, count in seen.items() if count >= max(2, -(-pdf.page_count // 2))}
+
+    def furniture(text: str, top: float) -> bool:
+        return (re.sub(r"\d+", "#", text.lower()), round(top / 4)) in repeating or PdfModel._line_key(text) in pdf.furniture
+
+    segments = [(n, t) for n, t, top in core if not furniture(t, top)]
+    for (font, cmap), entry in sorted(fonts.items()):
+        from data_integrity import DINGBAT_FONT_RE, SYMBOL_FONT_RE
+        symbolic = bool(SYMBOL_FONT_RE.search(font) or DINGBAT_FONT_RE.search(font))
+        if cmap != "none" and not symbolic:
+            continue
+        pages = ", ".join(f"p{n}" for n in sorted(entry["pages"]))
+        if cmap == "none":
+            report.add("FONT-NO-TEXT-MAP", CHECK,
+                       f"font {font} has no map from glyph codes to text ({entry['count']} characters on {pages}, "
+                       f"e.g. {entry['sample'].strip()!r}); what it spells is a guess")
+        else:
+            report.add("FONT-EXPOSURE", INFO,
+                       f"symbol font {font}: {entry['count']} characters on {pages} (e.g. {entry['sample'].strip()!r}), "
+                       f"{entry['decoded']} decoded from the Symbol encoding. Extractors read the font's ToUnicode map "
+                       f"and agree even when it is wrong: compare these places with the page image")
+    if invisible:
+        share = invisible / max(visible, 1)
+        scan = {n: [] for n in range(1, pdf.page_count + 1)}
+        flat = sorted({t for _, seg in segments for kinds in data_tokens(seg).values() for t in kinds})
+        if share >= 0.5:
+            report.add("SCAN-OCR-LAYER", CHECK,
+                       f"this PDF is a scan: {invisible} of its {visible} characters are invisible OCR text. The text layer "
+                       f"is unverified for every number, unit and identifier (stamps, handwriting, logos, 0/O, 1/l/I, stray "
+                       f"spaces); check these against the page images ({len(flat)} tokens): {', '.join(flat[:40])}"
+                       + (" ..." if len(flat) > 40 else ""))
+        else:
+            report.add("INVISIBLE-TEXT", CHECK, f"{invisible} characters are invisible text (render mode 3)")
+        report.extra["invisible_text_tokens"] = flat
+
+    pdf_tokens = merge_tokens(data_tokens(seg) for _, seg in segments)
+    adoc_tokens = merge_tokens(data_tokens(t) for t in adoc.texts)
+    where: dict[tuple[str, str], tuple[int, str]] = {}
+    for number, segment in segments:
+        for category, counter in data_tokens(segment).items():
+            for token in counter:
+                where.setdefault((category, token), (number, segment))
+    shown = 0
+    allowed = merge_tokens([data_tokens(t) for _, t, _ in every] + [data_tokens(adoc.title_text)])
+    mismatches = compare_tokens(pdf_tokens, adoc_tokens, allowed)
+    for category, token, in_pdf, in_adoc in mismatches:
+        page, segment = where.get((category, token), (None, ""))
+        index = segment.find(token.replace(" ", "")[:4]) if segment else -1
+        near = segment[max(index - 20, 0): index + len(token) + 20] if segment else ""
+        report.add("DATA-TOKEN-MISMATCH", CHECK,
+                   f"{category} {token!r}: {in_pdf} in the PDF, {in_adoc} in the AsciiDoc" + (f" (PDF: ...{near.strip()}...)" if near else ""),
+                   page=page, before=token, needle=near if in_adoc else "")
+        shown += 1
+    report.extra["token_totals"] = {k: sum(v.values()) for k, v in pdf_tokens.items()}
+    return report
+
+
 def _status(ok: bool) -> str:
     return "PASS" if ok else "FAIL"
 
@@ -1483,6 +1714,14 @@ def report(results: dict[str, Any], args: argparse.Namespace) -> bool:
         for run in r["lost_runs"][:5]:
             print(f"       not rendered: {run}")
 
+    data: DataReport = results["data"]
+    totals = data.extra.get("token_totals", {})
+    print(f"[{'CHECK' if data.needs_review else 'PASS'}] Data integrity: {sum(totals.values())} data tokens in the PDF "
+          f"({', '.join(f'{n} {k}' for k, n in totals.items())}), {data.counts()[CHECK]} to review, "
+          f"{data.counts()[FIXED]} corrected, {data.counts()[INFO]} noted")
+    for line in data.banner(limit=40):
+        print(line)
+
     if "appearance" in results:
         a = results["appearance"]
         gate = a["mean_score"] >= args.min_appearance and a["source_pages"] == a["rendered_pages"]
@@ -1523,6 +1762,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "extras": check_extras(args.pdf, args.adoc, adoc),
             "rendering": check_rendering(args.adoc, adoc),
             "columns": check_columns(pdf, adoc),
+            "data": check_data(pdf, adoc, args.adoc),
         }
         if args.rendered:
             results["appearance"] = check_appearance(args.pdf, args.rendered, args.diff_dir)
@@ -1533,8 +1773,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     pdf.close()
     passed = report(results, args)
     if args.json:
-        args.json.write_text(json.dumps(results, indent=2, default=list), encoding="utf-8")
-    return 0 if passed else 1
+        args.json.write_text(json.dumps({**results, "data": results["data"].to_dict()}, indent=2, default=list),
+                             encoding="utf-8")
+    if not passed:
+        return 1
+    return results["data"].exit_code
 
 
 if __name__ == "__main__":

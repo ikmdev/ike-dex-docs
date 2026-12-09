@@ -23,6 +23,28 @@
 #
 #   If the user has no picture tables, or wants the pictures kept as they are, pass --no-ocr.
 #   OCR affects only the tagged and layout engines; the Docling engine does its own OCR.
+#
+# SECOND NOTE FOR AI ASSISTANTS -- data integrity: what to do when this script exits with status 3
+#
+#   Numbers, units, comparators (< > ≤ ≥), identifiers and symbols (µ, α, ...) are the data of a regulatory
+#   document, and a PDF's text layer can be wrong about them without any text going missing. The script does not
+#   fail on such problems: it corrects what it can from the font's own encoding (a Symbol-font µ that the PDF's
+#   text map calls "m", a Word private-use code, an identifier broken by a line wrap) and FLAGS everything it
+#   cannot guarantee. Exit status 0 means no data finding needs a decision; status 3 means the output WAS written
+#   and one or more findings need one; 1 is an error. `&&` chains stop at 3 on purpose.
+#
+#   When the status is 3 (or the console shows a DATA-INTEGRITY block, or the .adoc holds `// DATA-CHECK [check]`
+#   comments), STOP before running semantic-linebreak, decomposing, placing topics or committing:
+#     1. read the DATA-INTEGRITY block on the console and the sidecar <output>.data-report.json;
+#     2. list every `check` item to the user, with its page and text (and the `fixed` items: automatic corrections
+#        they can confirm), in plain words;
+#     3. ask the user, with the AskUserQuestion tool where you have it, for each item or group of items whether
+#        to leave it as converted, correct it by hand from the page image, or re-run with another engine or flags;
+#     4. do not decide for them; apply the answers, delete the `// DATA-CHECK` comments you have resolved, and
+#        only then continue. check_fidelity.py repeats these findings (and checks numbers, units and identifiers
+#        against the PDF with no tolerance); it also exits with status 3 while any remain.
+#   A scan (a PDF whose text is an invisible OCR layer) always produces a SCAN-OCR-LAYER finding: its numbers and
+#   identifiers are unverified and must be compared with the page images before the text is trusted.
 
 """Convert PDF or Word (.docx) documents to AsciiDoc.
 
@@ -79,6 +101,8 @@ import zipfile
 from pathlib import Path
 from typing import Any, Optional, Sequence, Union
 from urllib.parse import unquote
+
+from data_integrity import CHECK, REPORT_SUFFIX, DataReport, scan_text
 
 SUPPORTED_EXTENSIONS = (".pdf", ".docx")
 ENGINES = ("auto", "tagged", "layout", "docling")
@@ -338,6 +362,7 @@ class DocumentToAsciiDocConverter:
         self._docling: Any = None
         self.last_engine: Optional[str] = None
         self.notes: list[str] = []
+        self.report = DataReport()  # data-integrity findings of the last conversion (see data_integrity.py)
 
     def _docling_converter(self) -> Any:
         """Docling is heavy (PyTorch), so it is only loaded when a document needs it."""
@@ -447,7 +472,17 @@ class DocumentToAsciiDocConverter:
         markdown, title = _normalize_headings(markdown, fallback_title)
 
         add_toc = had_toc if self._toc is None else self._toc
-        return self._markdown_to_asciidoc(markdown, title, add_toc)
+        adoc = self._markdown_to_asciidoc(markdown, title, add_toc)
+        self.report = DataReport(f"{stem}{extension}")
+        if extension == ".pdf":
+            self.report.add(
+                "DOCLING-TEXT-UNVERIFIED", CHECK,
+                "this PDF was read by Docling (a scan, or the engine was forced): its text comes from OCR or a layout "
+                "model, not from the PDF's own text layer. Every number, unit, comparator and identifier is UNVERIFIED; "
+                "check them against the page images")
+        for code, message, token in scan_text(adoc):
+            self.report.add(code, CHECK, message, needle=token)
+        return self.report.annotate(adoc)
 
     def _convert_pdf(
         self,
@@ -483,6 +518,7 @@ class DocumentToAsciiDocConverter:
             asciidoc = converter.convert()
             self.last_engine = "layout" if layout else "tagged"
             self.notes = converter.notes
+            self.report = converter.report
             return asciidoc
 
     def _relocate_images(
@@ -644,7 +680,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"Wrote {output} ({len(asciidoc)} characters, {converter.last_engine} engine)")
     for note in converter.notes:
         print(f"  {note}", file=sys.stderr)
-    return 0
+    # The data-integrity report: a sidecar next to the output (a stale one from an earlier run is removed),
+    # a block on the console, and exit status EXIT_DATA_REVIEW when something needs a human decision.
+    sidecar = output.with_suffix(REPORT_SUFFIX)
+    report = converter.report
+    if report.findings:
+        report.write(sidecar)
+    elif sidecar.exists():
+        sidecar.unlink()
+    for line in report.banner(sidecar=sidecar if report.findings else None):
+        print(line)
+    return report.exit_code
 
 
 if __name__ == "__main__":
